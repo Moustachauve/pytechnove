@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import Any, Final, Self
 
 import aiohttp
@@ -25,6 +26,17 @@ from .models import Station
 MIN_CURRENT: Final[int] = 8
 
 
+def _giveup_on_non_retryable(error: Exception) -> bool:
+    """Return True when an exception should not be retried."""
+    if isinstance(error, TechnoVEConnectionError):
+        return False
+    return not (
+        isinstance(error, TechnoVEError)
+        and bool(error.args)
+        and error.args[0] == HTTPStatus.SERVICE_UNAVAILABLE
+    )
+
+
 @dataclass
 class TechnoVE:
     """Main class for handling connections with TechnoVE."""
@@ -34,10 +46,10 @@ class TechnoVE:
     request_timeout: float = 8.0
     _close_session: bool = False
     station: Station | None = None
-
-    @backoff.on_exception(
-        backoff.expo, TechnoVEConnectionError, max_tries=3, logger=None
+    _request_lock: asyncio.Lock = field(
+        default_factory=asyncio.Lock, init=False, repr=False
     )
+
     async def request(
         self,
         uri: str = "",
@@ -46,13 +58,13 @@ class TechnoVE:
     ) -> Any:
         """Handle a request to a TechnoVE station.
 
-        A generic method for sending/handling HTTP requests done gainst
+        A generic method for sending/handling HTTP requests done against
         the TechnoVE station.
 
         Args:
         ----
             uri: Request URI, for example `/station/get/info`.
-            method: HTTP method to use for the request.E.g., "GET" or "POST".
+            method: HTTP method to use for the request. E.g., "GET" or "POST".
             data: Dictionary of data to send to the TechnoVE station.
 
         Returns:
@@ -62,17 +74,35 @@ class TechnoVE:
 
         Raises:
         ------
-            TechnoVEConnectionError: An error occurred while communication with
+            TechnoVEConnectionError: An error occurred while communicating with
                 the TechnoVE station.
             TechnoVEConnectionTimeoutError: A timeout occurred while communicating
                 with the TechnoVE station.
             TechnoVEError: Received an unexpected response from the TechnoVE station.
 
         """
+        async with self._request_lock:
+            return await self._request_with_backoff(uri, method, data)
+
+    @backoff.on_exception(
+        backoff.expo,
+        (TechnoVEConnectionError, TechnoVEError),
+        max_tries=3,
+        giveup=_giveup_on_non_retryable,
+        logger=None,
+    )
+    async def _request_with_backoff(
+        self,
+        uri: str,
+        method: str,
+        data: dict[str, Any] | None,
+    ) -> Any:
+        """Send an HTTP request to the station with retry handling."""
         url = URL.build(scheme="http", host=self.station_ip, port=80, path=uri)
 
         headers = {
             "Accept": "application/json, text/plain, */*",
+            "Connection": "close",
         }
 
         if self.session is None:
@@ -80,31 +110,30 @@ class TechnoVE:
             self._close_session = True
 
         try:
-            async with asyncio.timeout(self.request_timeout):
-                response = await self.session.request(
+            async with (
+                asyncio.timeout(self.request_timeout),
+                self.session.request(
                     method,
                     url,
                     json=data,
                     headers=headers,
-                )
+                ) as response,
+            ):
+                if response.status // 100 in [4, 5]:
+                    contents = await response.read()
+                    decoded_contents = contents.decode("utf8")
+                    error_data: Any = {"message": decoded_contents}
+                    if response.content_type == "application/json":
+                        with contextlib.suppress(json.JSONDecodeError):
+                            error_data = json.loads(decoded_contents)
+                    raise TechnoVEError(response.status, error_data)
 
-            if response.status // 100 in [4, 5]:
-                contents = await response.read()
-                response.close()
-
-                decoded_contents = contents.decode("utf8")
-                error_data: Any = {"message": decoded_contents}
                 if response.content_type == "application/json":
-                    with contextlib.suppress(json.JSONDecodeError):
-                        error_data = json.loads(decoded_contents)
-                raise TechnoVEError(response.status, error_data)
+                    response_data = await response.json()
+                else:
+                    response_data = await response.text()
 
-            if response.content_type == "application/json":
-                response_data = await response.json()
-            else:
-                response_data = await response.text()
-
-        except asyncio.TimeoutError as exception:
+        except TimeoutError as exception:
             msg = (
                 "Timeout occurred while connecting"
                 f" to TechnoVE station at {self.station_ip}"
