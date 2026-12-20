@@ -462,3 +462,98 @@ async def test_set_max_current_no_station(
             "current": 32,
         }
         aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_connection_close_header(aresponses: ResponsesMockServer) -> None:
+    """Test requests include Connection: close to avoid holding ESP32 sockets."""
+    aresponses.add(
+        "example.com",
+        "/",
+        "GET",
+        aresponses.Response(
+            status=200,
+            headers={"Content-Type": "application/json"},
+            text='{"status": "ok"}',
+        ),
+    )
+    async with aiohttp.ClientSession() as session:
+        technove = TechnoVE("example.com", session=session)
+        await technove.request("/")
+        assert aresponses.history[0].request.headers["Connection"] == "close"
+        aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_http_error503_retry_succeeds(aresponses: ResponsesMockServer) -> None:
+    """Test HTTP 503 busy responses are retried and succeed when station recovers."""
+    aresponses.add(
+        "example.com",
+        "/",
+        "GET",
+        aresponses.Response(body=b"", status=503),
+        repeat=2,
+    )
+    aresponses.add(
+        "example.com",
+        "/",
+        "GET",
+        aresponses.Response(
+            status=200,
+            headers={"Content-Type": "application/json"},
+            text='{"status": "ok"}',
+        ),
+    )
+    async with aiohttp.ClientSession() as session:
+        technove = TechnoVE("example.com", session=session)
+        response = await technove.request("/")
+        assert response == {"status": "ok"}
+        aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_http_error503_exhausted(aresponses: ResponsesMockServer) -> None:
+    """Test HTTP 503 raises TechnoVEError after exhausting retries."""
+    aresponses.add(
+        "example.com",
+        "/",
+        "GET",
+        aresponses.Response(body=b"", status=503),
+        repeat=3,
+    )
+    async with aiohttp.ClientSession() as session:
+        technove = TechnoVE("example.com", session=session)
+        with pytest.raises(TechnoVEError) as exc_info:
+            await technove.request("/")
+        assert exc_info.value.args == (503, {"message": ""})
+        aresponses.assert_plan_strictly_followed()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_requests_serialized(
+    aresponses: ResponsesMockServer,
+) -> None:
+    """Test concurrent requests on the same TechnoVE instance are serialized."""
+    in_flight = 0
+    max_in_flight = 0
+
+    async def response_handler(_: aiohttp.ClientResponse) -> Response:
+        """Track concurrent in-flight requests."""
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.05)
+        in_flight -= 1
+        return aresponses.Response(
+            status=200,
+            headers={"Content-Type": "application/json"},
+            text='{"status": "ok"}',
+        )
+
+    aresponses.add("example.com", "/", "GET", response_handler, repeat=2)
+    async with aiohttp.ClientSession() as session:
+        technove = TechnoVE("example.com", session=session)
+        results = await asyncio.gather(technove.request("/"), technove.request("/"))
+        assert results == [{"status": "ok"}, {"status": "ok"}]
+        assert max_in_flight == 1
+        aresponses.assert_plan_strictly_followed()
