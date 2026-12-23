@@ -28,12 +28,8 @@ MIN_CURRENT: Final[int] = 8
 
 def _giveup_on_non_retryable(error: Exception) -> bool:
     """Return True when an exception should not be retried."""
-    if isinstance(error, TechnoVEConnectionError):
-        return False
-    return not (
-        isinstance(error, TechnoVEError)
-        and bool(error.args)
-        and error.args[0] == HTTPStatus.SERVICE_UNAVAILABLE
+    return not isinstance(error, TechnoVEConnectionError) and error.args[:1] != (
+        HTTPStatus.SERVICE_UNAVAILABLE,
     )
 
 
@@ -47,7 +43,7 @@ class TechnoVE:
     _close_session: bool = False
     station: Station | None = None
     _request_lock: asyncio.Lock = field(
-        default_factory=asyncio.Lock, init=False, repr=False
+        default_factory=asyncio.Lock, init=False, repr=False, compare=False
     )
 
     async def request(
@@ -86,7 +82,7 @@ class TechnoVE:
 
     @backoff.on_exception(
         backoff.expo,
-        (TechnoVEConnectionError, TechnoVEError),
+        TechnoVEError,
         max_tries=3,
         giveup=_giveup_on_non_retryable,
         logger=None,
@@ -267,7 +263,7 @@ class TechnoVE:
 
         Args:
         ----
-            _exc_info: Exec type.
+            _exc_info: Exception info.
 
         """
         await self.close()

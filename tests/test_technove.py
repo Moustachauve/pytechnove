@@ -390,7 +390,7 @@ async def test_set_max_current_too_low() -> None:
 
 @pytest.mark.asyncio
 async def test_set_max_current_too_high() -> None:
-    """Test failure when setting the max current below 0."""
+    """Test failure when setting the max current above max_station_current."""
     technove = TechnoVE("example.com")
     technove.station = Station({"maxStationCurrent": 32, "inSharingMode": False})
     with pytest.raises(TechnoVEOutOfBoundError):
@@ -557,3 +557,8 @@ async def test_concurrent_requests_serialized(
         assert results == [{"status": "ok"}, {"status": "ok"}]
         assert max_in_flight == 1
         aresponses.assert_plan_strictly_followed()
+
+
+def test_equality() -> None:
+    """Test TechnoVE instances with identical fields compare equal."""
+    assert TechnoVE("example.com") == TechnoVE("example.com")
